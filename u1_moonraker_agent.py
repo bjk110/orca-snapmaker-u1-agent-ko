@@ -4,7 +4,7 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "Snapmaker U1 Agent"
-# description = "LAN printing for the Snapmaker U1 via Moonraker, with print options (timelapse, flow calibration, bed leveling), filament slot sync, printer status, camera and a U1 device tab."
+# description = "Moonraker를 통해 Snapmaker U1의 LAN 인쇄, 타임랩스, 유량 보정, 베드 레벨링, 필라멘트 슬롯 동기화를 지원합니다. U1 탭에서 프린터 상태와 카메라를 확인할 수 있습니다."
 # author = "dr-apple"
 # version = "0.6.2"
 # ///
@@ -27,6 +27,7 @@ import concurrent.futures
 import http.client
 import json
 import os
+import posixpath
 import queue
 import re
 import socket
@@ -494,7 +495,7 @@ def printer_cameras(client):
             if "://" not in url:
                 scheme = "https" if client.use_ssl else "http"
                 url = f"{scheme}://{client.host}/{url.lstrip('/')}"
-            cameras.append({"name": cam.get("name") or f"Camera {len(cameras) + 1}", "url": url})
+            cameras.append({"name": cam.get("name") or f"카메라 {len(cameras) + 1}", "url": url})
     log(f"cameras: {cameras}")
     return cameras
 
@@ -513,7 +514,7 @@ def job_thumbnail_url(client, filename):
         return ""
     best = max(thumbs, key=lambda t: t.get("width", 0) * t.get("height", 0))
     # Thumbnail paths are relative to the G-code file's folder
-    path = os.path.join(os.path.dirname(filename), best["relative_path"])
+    path = posixpath.join(posixpath.dirname(filename), best["relative_path"])
     scheme = "https" if client.use_ssl else "http"
     return f"{scheme}://{client.host}:{client.port}/server/files/gcodes/{urllib.parse.quote(path)}"
 
@@ -772,14 +773,10 @@ class U1Agent(pa.PrinterAgentBase):
         self.dev_ip = ""
         self.dev_name = "Snapmaker U1"
         self.version = ""
-        self.status = {}
+        self._clear_connection_state()
         # Read on host-thread calls, matched against the slots in every status push: the host's
         # filament sync reads the slots from the push before the one its own request triggers
         self.known_filaments = []
-        self.camera_url = ""
-        self.cameras = []
-        self.thumbnail_for = None
-        self.thumbnail_url = ""
         self.page_message = ""
         self.pool = None
         # The U1 tab reads the live agent; the host keeps one instance per agent id
@@ -791,7 +788,7 @@ class U1Agent(pa.PrinterAgentBase):
 
     def get_agent_info(self):
         return pa.AgentInfo(AGENT_ID, AGENT_NAME, AGENT_VERSION,
-                            "Snapmaker U1 via Moonraker: print options, filament sync, status")
+                            "Moonraker를 통한 Snapmaker U1 인쇄, 필라멘트 동기화 및 상태 확인")
 
     # Host callbacks: store them, they may be None
     def _store(self, key, fn):
@@ -867,6 +864,13 @@ class U1Agent(pa.PrinterAgentBase):
         return OK
 
     # Connection
+    def _clear_connection_state(self):
+        """Clear cached printer data under the connection lock after initialization."""
+        self.connected = False
+        self.status = {}
+        self.cameras = []
+        self.thumbnail_url = ""
+
     def connect_printer(self, params):
         log(f"connect_printer dev_id={params.dev_id!r} host={params.host!r} port={params.port!r}")
         if not params.host:
@@ -880,7 +884,7 @@ class U1Agent(pa.PrinterAgentBase):
             self.client = client
             self.dev_id = params.dev_id or params.host
             self.dev_ip = params.host
-            self.status = {}
+            self._clear_connection_state()
         try:
             threading.Thread(target=self._connection_loop, args=(generation, client),
                              name=f"{AGENT_ID}-status", daemon=True).start()
@@ -893,6 +897,7 @@ class U1Agent(pa.PrinterAgentBase):
         with self.lock:
             self.generation += 1
             self.client = None
+            self._clear_connection_state()
         return OK
 
     def on_unload(self):
@@ -909,24 +914,30 @@ class U1Agent(pa.PrinterAgentBase):
 
     def _connection_loop(self, generation, client):
         connected = False
+        thumbnail_for = None
         last_error = None
         while self._current(generation):
             try:
                 if not connected:
                     info = client.request("GET", "/printer/info")
-                    self.dev_name = info.get("hostname") or self.dev_name
-                    self.version = info.get("software_version", "")
-                    self.cameras = printer_cameras(client)
-                    self.camera_url = self.cameras[0]["url"] if self.cameras else ""
+                    cameras = printer_cameras(client)
                 status = client.query(STATUS_OBJECTS)
+                filename = (status.get("print_stats") or {}).get("filename") or ""
+                thumbnail_changed = filename != thumbnail_for
+                if thumbnail_changed:
+                    thumbnail_url = job_thumbnail_url(client, filename)
                 with self.lock:
                     if not self._current(generation):
                         return
+                    if not connected:
+                        self.dev_name = info.get("hostname") or self.dev_name
+                        self.version = info.get("software_version", "")
+                        self.cameras = cameras
                     self.status = status
-                filename = (status.get("print_stats") or {}).get("filename") or ""
-                if filename != self.thumbnail_for:
-                    self.thumbnail_url = job_thumbnail_url(client, filename)
-                    self.thumbnail_for = filename
+                    self.connected = bool(status)
+                    if thumbnail_changed:
+                        self.thumbnail_url = thumbnail_url
+                        thumbnail_for = filename
                 if not connected:
                     connected = True
                     log(f"connected to {client.host}:{client.port} ({self.version})")
@@ -937,6 +948,12 @@ class U1Agent(pa.PrinterAgentBase):
                 last_error = None
                 time.sleep(POLL_INTERVAL)
             except Exception as e:
+                with self.lock:
+                    if not self._current(generation):
+                        return
+                    self._clear_connection_state()
+                connected = False
+                thumbnail_for = None
                 if str(e) != last_error:
                     log(f"status poll failed: {e}")
                     last_error = str(e)
@@ -944,10 +961,11 @@ class U1Agent(pa.PrinterAgentBase):
 
     # Camera: the host shows the snapshot URL in a web view and reloads it several times a second
     def get_camera_stream_mode(self):
-        return pa.CameraStreamMode.HTTP_SNAPSHOT if self.camera_url else pa.CameraStreamMode.None_
+        return pa.CameraStreamMode.HTTP_SNAPSHOT if self.get_camera_url() else pa.CameraStreamMode.None_
 
     def get_camera_url(self):
-        return self.camera_url
+        cameras = self.cameras
+        return cameras[0]["url"] if cameras else ""
 
     # Filament sync: the host asks, the slots arrive with the status push
     def get_filament_sync_mode(self):
@@ -968,7 +986,9 @@ class U1Agent(pa.PrinterAgentBase):
             return False
         known = selected_filaments()
         with self.lock:
-            self.status["print_task_config"] = task_config
+            if client is not self.client:
+                return False
+            self.status = {**self.status, "print_task_config": task_config}
             self.known_filaments = known
         log(f"filament sync: {[(t['slot'], t['type'], match_filament_id(t, known)) for t in trays if t['exists']]}")
         self._push_status()
@@ -996,17 +1016,17 @@ class U1Agent(pa.PrinterAgentBase):
         """Select each planned preset for its slot. Plugin thread only: the call blocks until the
         host has switched the slot, including any prompt about unsaved filament edits."""
         if not plan:
-            self.page_message = "Filament-Profile passen bereits"
+            self.page_message = "변경할 필라멘트 프리셋이 없습니다."
             return
         done = []
         for slot, name in plan:
             try:
                 orca.host.preset.filament.begin_update(slot_number=slot, preset_name=name)
-                done.append(f"{slot}: {name}")
+                done.append(f"{slot}번 슬롯 → {name}")
                 log(f"slot {slot} -> {name}")
             except Exception as e:
                 log(f"slot {slot} -> {name} failed: {e}")
-        self.page_message = "Profile zugewiesen: " + ", ".join(done) if done else "Profile nicht zugewiesen, siehe Log"
+        self.page_message = "프리셋 지정 완료 · " + ", ".join(done) if done else "프리셋을 지정하지 못했습니다. 로그를 확인하세요."
 
     # Commands from the device tab (Bambu JSON)
     def send_message(self, dev_id, json_str, qos, flag):
@@ -1087,8 +1107,10 @@ class U1Agent(pa.PrinterAgentBase):
     # U1 tab: the page polls page_state() and sends page_command() requests
     def page_state(self):
         with self.lock:
-            status = self.status
-            connected = self.client is not None and bool(status)
+            connected = self.connected
+            status = self.status if connected else {}
+            name, host, version = self.dev_name, self.dev_ip, self.version
+            thumbnail, cameras = self.thumbnail_url, self.cameras
             message = self.page_message
         stats = status.get("print_stats") or {}
         info = stats.get("info") or {}
@@ -1121,9 +1143,9 @@ class U1Agent(pa.PrinterAgentBase):
         return {
             "agent": True,
             "connected": connected,
-            "name": self.dev_name,
-            "host": self.dev_ip,
-            "version": self.version,
+            "name": name,
+            "host": host,
+            "version": version,
             "state": state,
             "filename": stats.get("filename") or "",
             "progress": progress,
@@ -1136,64 +1158,66 @@ class U1Agent(pa.PrinterAgentBase):
             "homed": toolhead.get("homed_axes") or "",
             "bed": {"temp": bed.get("temperature"), "target": bed.get("target")},
             "slots": slots,
-            "thumbnail": self.thumbnail_url,
-            "cameras": self.cameras,
+            "thumbnail": thumbnail,
+            "cameras": cameras,
             "message": message,
         }
 
     def page_command(self, data):
         """Run one whitelisted request from the U1 tab; the result shows up in page_state()."""
-        if data.get("cmd") == "assign_presets":
-            self._page_assign_presets()
-            return
-        client = self.client
-        if client is None:
-            self.page_message = "Drucker nicht verbunden"
-            return
         with self.lock:
+            client = self.client
+            if client is None or not self.connected:
+                self.page_message = "프린터가 연결되어 있지 않습니다."
+                return
             busy = str((self.status.get("print_stats") or {}).get("state")) in ("printing", "paused")
         cmd = data.get("cmd")
+        if cmd == "assign_presets":
+            self._page_assign_presets()
+            return
         try:
             if cmd in ("pause", "resume", "cancel"):
-                label = {"pause": "Pause", "resume": "Fortsetzen", "cancel": "Abbrechen"}[cmd]
+                label = {"pause": "인쇄 일시 정지", "resume": "인쇄 재개", "cancel": "인쇄 취소"}[cmd]
                 action = lambda: client.request("POST", f"/printer/print/{cmd}")
             elif cmd == "temp":
                 heater = data.get("heater")
                 limit = TEMP_LIMITS.get(heater)
                 if limit is None:
-                    raise ValueError("unbekannte Heizung")
+                    raise ValueError("지원하지 않는 히터입니다.")
                 target = max(0, min(limit, int(data.get("target", 0))))
-                label = f"{heater} auf {target} °C"
+                heater_name = "베드" if heater == "heater_bed" else f"툴헤드 {TOOL_HEATERS.index(heater) + 1}"
+                label = f"{heater_name} 온도 {target} °C 설정"
                 action = lambda: client.gcode(f"SET_HEATER_TEMPERATURE HEATER={heater} TARGET={target}")
             elif busy:
-                raise ValueError("Während des Drucks gesperrt")
+                raise ValueError("인쇄 중에는 이동이나 툴헤드 변경을 할 수 없습니다.")
             elif cmd == "home":
-                label = "Referenzfahrt"
+                label = "원점 복귀"
                 action = lambda: client.gcode("G28")
             elif cmd == "tool":
                 index = int(data.get("index", -1))
                 if not 0 <= index < len(TOOL_HEATERS):
-                    raise ValueError("unbekanntes Tool")
-                label = f"Tool {index + 1}"
+                    raise ValueError("지원하지 않는 툴헤드입니다.")
+                label = f"툴헤드 {index + 1} 선택"
                 action = lambda: client.gcode(f"T{index}")
             elif cmd == "jog":
                 axis = data.get("axis")
                 dist = float(data.get("dist", 0))
                 if axis not in ("X", "Y", "Z") or abs(dist) not in JOG_STEPS:
-                    raise ValueError("ungültige Bewegung")
+                    raise ValueError("이동 축이나 거리가 올바르지 않습니다.")
                 feed = 6000 if axis in "XY" else 600
-                label = f"{axis} {dist:+g} mm"
+                label = f"{axis}축 {dist:+g} mm 이동"
                 action = lambda: client.gcode(f"G91\nG1 {axis}{dist:g} F{feed}\nG90")
             elif cmd == "extrude":
                 dist = float(data.get("dist", 0))
                 if abs(dist) not in EXTRUDE_STEPS:
-                    raise ValueError("ungültige Extrusion")
-                label = f"Extruder {dist:+g} mm"
+                    raise ValueError("압출 거리가 올바르지 않습니다.")
+                direction = "압출" if dist > 0 else "후퇴"
+                label = f"필라멘트 {abs(dist):g} mm {direction}"
                 action = lambda: client.gcode(f"M83\nG1 E{dist:g} F300")
             else:
-                raise ValueError(f"unbekannter Befehl {cmd!r}")
+                raise ValueError(f"지원하지 않는 명령입니다 ({cmd!r}).")
         except (ValueError, TypeError) as e:
-            self.page_message = f"Abgelehnt: {e}"
+            self.page_message = f"명령을 실행할 수 없습니다. {e}"
             return
 
         self.page_message = f"{label} …"
@@ -1201,39 +1225,39 @@ class U1Agent(pa.PrinterAgentBase):
         def run():
             try:
                 action()
-                self.page_message = f"{label}: OK"
+                self.page_message = f"{label} 완료"
             except Exception as e:
-                self.page_message = f"{label}: {e}"
+                self.page_message = f"{label} 실패. {e}"
 
         self._async(run)
 
     def _page_assign_presets(self):
-        """The tab's "Profile zuweisen": plan on the UI thread, select on a plugin thread."""
+        """Plan preset assignment on the UI thread and apply it on a plugin thread."""
         if not can_assign_presets():
-            self.page_message = "Profile zuweisen braucht OrcaSlicer 2.5 Beta"
+            self.page_message = "프리셋을 지정하려면 OrcaSlicer 2.5 베타 이상이 필요합니다."
             return
         with self.lock:
             trays = build_trays(self.status.get("print_task_config") or {})
         if not trays:
-            self.page_message = "Keine Filament-Slots vom Drucker"
+            self.page_message = "프린터에서 필라멘트 슬롯 정보를 가져오지 못했습니다."
             return
         try:
             assigned = list(orca.host.preset_bundle().current_filament_preset_names())
         except Exception as e:
-            self.page_message = f"Profile zuweisen: {e}"
+            self.page_message = f"프리셋을 지정하지 못했습니다. {e}"
             return
         plan = plan_slot_presets(trays, filament_catalog(), assigned)
-        self.page_message = "Profile zuweisen …"
+        self.page_message = "프리셋 지정 중…"
         self._async(lambda: self._assign_presets(plan))
 
     # Jobs
     def _upload_job(self, params, update_fn, cancel_fn):
-        """Upload on a worker thread; host callbacks stay on the calling job thread."""
+        """Return the client and stored path; run host callbacks on the calling job thread."""
         client = self.client
         if client is None:
             raise RuntimeError("printer not connected")
         if update_fn:
-            update_fn(STAGE_CREATE, 0, "Preparing...")
+            update_fn(STAGE_CREATE, 0, "파일 준비 중…")
         name = remote_filename(params)
         source, plate = params.filename, params.plate_index
         progress = queue.SimpleQueue()
@@ -1248,29 +1272,40 @@ class U1Agent(pa.PrinterAgentBase):
             try:
                 percent = progress.get(timeout=0.2)
                 if update_fn:
-                    update_fn(STAGE_UPLOAD, percent, "Uploading G-code...")
+                    update_fn(STAGE_UPLOAD, percent, "G-code 업로드 중…")
             except queue.Empty:
                 pass
             if cancel_fn and cancel_fn():
                 cancel.set()
             if future.done() and progress.empty():
-                return future.result()
+                return client, future.result()
             if time.monotonic() > deadline:
                 cancel.set()
                 raise TimeoutError("upload timed out")
 
-    def _start(self, path, params, update_fn):
-        client = self.client
+    def _start(self, client, path, params, update_fn, cancel_fn):
         if client is None:
             raise RuntimeError("printer not connected")
-        if update_fn:
-            update_fn(STAGE_SENDING, 0, "Starting print...")
+        if cancel_fn and cancel_fn():
+            raise Cancelled()
         with self.lock:
+            if client is not self.client:
+                raise RuntimeError("printer connection changed before print started")
             slots = len((self.status.get("print_task_config") or {}).get("filament_exist") or []) or 4
         options = print_options(params, slots)
-        log(f"start_local_print {path} options={options}")
-        self._run(lambda: client.rpc("server.files.start_local_print",
-                                     {"type": "gcode", "path": path, "options": options}), timeout=45)
+        if update_fn:
+            update_fn(STAGE_SENDING, 0, "인쇄 시작 중…")
+            if cancel_fn and cancel_fn():
+                raise Cancelled()
+
+        def start():
+            with self.lock:
+                if client is not self.client:
+                    raise RuntimeError("printer connection changed before print started")
+            log(f"start_local_print {path} options={options}")
+            client.rpc("server.files.start_local_print", {"type": "gcode", "path": path, "options": options})
+
+        self._run(start, timeout=45)
 
     def start_send_gcode_to_sdcard(self, params, update_fn, cancel_fn, wait_fn):
         # The host also calls this with project_name "verify_job" to test the connection
@@ -1283,38 +1318,39 @@ class U1Agent(pa.PrinterAgentBase):
                 log(f"connection check failed: {e}")
                 return FAILED
         try:
-            path = self._upload_job(params, update_fn, cancel_fn)
+            self._upload_job(params, update_fn, cancel_fn)
         except Cancelled:
             return FAILED
         except Exception as e:
             log(f"send failed: {e}")
             return FAILED
         if update_fn:
-            update_fn(STAGE_FINISHED, 100, "File uploaded")
+            update_fn(STAGE_FINISHED, 100, "파일을 업로드했습니다.")
         return OK
 
     def start_local_print(self, params, update_fn, cancel_fn):
         try:
-            path = self._upload_job(params, update_fn, cancel_fn)
-            if cancel_fn and cancel_fn():
-                return FAILED
-            self._start(path, params, update_fn)
+            client, path = self._upload_job(params, update_fn, cancel_fn)
+            self._start(client, path, params, update_fn, cancel_fn)
         except Cancelled:
             return FAILED
         except Exception as e:
             log(f"print failed: {e}")
             return FAILED
         if update_fn:
-            update_fn(STAGE_FINISHED, 100, "Print started")
+            update_fn(STAGE_FINISHED, 100, "인쇄를 시작했습니다.")
         return OK
 
     def start_local_print_with_record(self, params, update_fn, cancel_fn, wait_fn):
         return self.start_local_print(params, update_fn, cancel_fn)
 
     def start_sdcard_print(self, params, update_fn, cancel_fn):
+        client = self.client
         path = params.dst_file or os.path.basename(params.filename)
         try:
-            self._start(path, params, update_fn)
+            self._start(client, path, params, update_fn, cancel_fn)
+        except Cancelled:
+            return FAILED
         except Exception as e:
             log(f"print from storage failed: {e}")
             return FAILED
@@ -1345,7 +1381,7 @@ class U1Agent(pa.PrinterAgentBase):
 # ---------------------------------------------------------------------------
 
 PAGE_HTML = """<!doctype html>
-<html><head><meta charset="utf-8">
+<html lang="ko"><head><meta charset="utf-8">
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; padding: 12px; font-family: var(--orca-font, system-ui); font-size: 13px;
@@ -1358,6 +1394,7 @@ PAGE_HTML = """<!doctype html>
   .head h3 { margin: 0; font-size: 13px; font-weight: 600; }
   .grow { flex: 1; }
   .muted { color: var(--orca-muted); }
+  [hidden] { display: none !important; }
   button { cursor: pointer; padding: 5px 10px; border-radius: 6px; }
   button:disabled { opacity: .4; cursor: default; }
   .seg { display: inline-flex; border: 1px solid var(--orca-border); border-radius: 6px; overflow: hidden; }
@@ -1398,17 +1435,17 @@ PAGE_HTML = """<!doctype html>
 <div id="main" class="grid" hidden>
   <div class="col">
     <div class="card camcard">
-      <div class="head"><h3>Kamera</h3><span class="grow"></span><span id="cams" class="seg"></span>
-        <button id="camtoggle">Stopp</button></div>
-      <div class="camview" id="camview"><img id="cam" alt=""></div>
+      <div class="head"><h3>카메라</h3><span class="grow"></span><span id="cams" class="seg"></span>
+        <button id="camtoggle">정지</button></div>
+      <div class="camview"><img id="cam" alt="프린터 카메라" hidden><span id="cam-empty">카메라를 찾을 수 없습니다.</span></div>
     </div>
     <div class="card">
-      <div class="head"><h3>Druckauftrag</h3><span id="badge" class="badge"></span><span class="grow"></span>
-        <button id="pause" data-cmd="pause">Pause</button>
-        <button id="resume" data-cmd="resume">Fortsetzen</button>
-        <button id="cancel">Abbrechen</button></div>
+      <div class="head"><h3>인쇄 작업</h3><span id="badge" class="badge"></span><span class="grow"></span>
+        <button id="pause" data-cmd="pause">일시 정지</button>
+        <button id="resume" data-cmd="resume">재개</button>
+        <button id="cancel">취소</button></div>
       <div class="job">
-        <img id="thumb" class="thumb" alt="" hidden>
+        <img id="thumb" class="thumb" alt="인쇄 작업 미리보기" hidden>
         <div class="grow">
           <div id="filename" style="font-weight:600"></div>
           <div class="bar"><div id="bar"></div></div>
@@ -1420,37 +1457,38 @@ PAGE_HTML = """<!doctype html>
   </div>
   <div class="col">
     <div class="card">
-      <div class="head"><h3 id="title">Steuerung</h3><span class="grow"></span><span id="tools" class="seg"></span></div>
+      <div class="head"><h3 id="title">프린터 제어</h3><span class="grow"></span><span id="tools" class="seg"></span></div>
       <div class="temps" id="temps"></div>
       <div class="controls">
-        <div class="stack"><span class="muted">Extruder</span>
-          <button data-extrude="-1" title="Zurückziehen">E−</button>
-          <button data-extrude="1" title="Extrudieren">E+</button></div>
+        <div class="stack"><span class="muted">압출기</span>
+          <button data-extrude="-1" title="필라멘트 후퇴">E−</button>
+          <button data-extrude="1" title="필라멘트 압출">E+</button></div>
         <div class="pad">
           <span></span><button data-axis="Y" data-dir="1">Y+</button><span></span>
-          <button data-axis="X" data-dir="-1">X−</button><button id="home" title="Referenzfahrt">⌂</button>
+          <button data-axis="X" data-dir="-1">X−</button><button id="home" title="원점 복귀">⌂</button>
           <button data-axis="X" data-dir="1">X+</button>
           <span></span><button data-axis="Y" data-dir="-1">Y−</button><span></span>
         </div>
         <div class="stack"><span class="muted">Z</span>
-          <button data-axis="Z" data-dir="1" title="Abstand vergrößern">Z+</button>
-          <button data-axis="Z" data-dir="-1" title="Abstand verkleinern">Z−</button></div>
+          <button data-axis="Z" data-dir="1" title="Z축 양의 방향으로 이동">Z+</button>
+          <button data-axis="Z" data-dir="-1" title="Z축 음의 방향으로 이동">Z−</button></div>
       </div>
       <div class="row" style="justify-content:center;margin-top:10px">
-        <span class="muted">Schritt</span><span id="steps" class="seg"></span></div>
+        <span class="muted">이동 간격</span><span id="steps" class="seg"></span></div>
       <div id="message" class="muted" style="margin-top:10px"></div>
     </div>
     <div class="card">
-      <div class="head"><h3>Filament</h3><span class="grow"></span><span id="homed" class="muted"></span>
-        <button data-cmd="assign_presets" title="Jedem Slot im Projekt das passende Filament-Profil zuweisen">Profile zuweisen</button></div>
+      <div class="head"><h3>필라멘트</h3><span class="grow"></span><span id="homed" class="muted"></span>
+        <button data-cmd="assign_presets" title="프로젝트의 각 슬롯에 맞는 필라멘트 프리셋 지정">프리셋 지정</button></div>
       <div class="slots" id="slots"></div>
     </div>
   </div>
 </div>
 <script>
   const $ = id => document.getElementById(id);
-  const STATES = { standby: "Bereit", printing: "Druckt", paused: "Pausiert", complete: "Fertig",
-                   cancelled: "Abgebrochen", error: "Fehler" };
+  const cam = $("cam");
+  const STATES = { standby: "대기", printing: "인쇄 중", paused: "일시 정지", complete: "완료",
+                   cancelled: "취소됨", error: "오류" };
   let state = null, camIndex = 0, camOn = true, camLoading = false, step = 10, cancelArmed = 0;
 
   const send = obj => orca.postMessage(obj);
@@ -1463,7 +1501,7 @@ PAGE_HTML = """<!doctype html>
   function fmtTime(s) {
     if (s == null) return "";
     const m = Math.round(s / 60);
-    return m >= 60 ? Math.floor(m / 60) + " h " + (m % 60) + " min" : m + " min";
+    return m >= 60 ? Math.floor(m / 60) + "시간 " + (m % 60) + "분" : m + "분";
   }
   function deg(v) { return v == null ? "–" : Math.round(v); }
   function textColor(rgba) {
@@ -1489,23 +1527,30 @@ PAGE_HTML = """<!doctype html>
     const ready = s.agent && s.connected;
     $("notice").hidden = ready;
     $("main").hidden = !ready;
+    const hasCamera = ready && s.cameras.length > 0;
+    cam.hidden = !hasCamera;
+    $("cam-empty").hidden = hasCamera;
+    if (!hasCamera) {
+      cam.removeAttribute("src");
+      camLoading = false;
+    }
     if (!ready) {
       $("notice").textContent = s.agent
-        ? "Verbinde mit dem Drucker …"
-        : "Der Drucker-Agent „Snapmaker U1 (Moonraker)“ ist nicht aktiv. Wähle ihn im Drucker-Preset unter Drucker-Agent aus.";
+        ? "프린터에 연결하는 중…"
+        : "프린터 프리셋의 프린터 에이전트 항목에서 Snapmaker U1 (Moonraker)를 선택하세요.";
       return;
     }
     const busy = s.state === "printing" || s.state === "paused";
     $("title").textContent = s.name + " · " + s.host;
 
     // Job
-    $("badge").textContent = STATES[s.state] || s.state;
+    $("badge").textContent = STATES[s.state] || "알 수 없는 상태";
     $("badge").classList.toggle("active", busy);
-    $("filename").textContent = s.filename || "Kein Druckauftrag";
+    $("filename").textContent = s.filename || "인쇄 작업 없음";
     $("bar").style.width = Math.round(s.progress * 100) + "%";
-    $("pct").textContent = Math.round(s.progress * 100) + " %";
-    $("layer").textContent = s.layers ? "Schicht " + (s.layer || 0) + "/" + s.layers : "";
-    $("times").textContent = busy ? fmtTime(s.elapsed) + (s.remaining != null ? " · noch " + fmtTime(s.remaining) : "") : "";
+    $("pct").textContent = Math.round(s.progress * 100) + "%";
+    $("layer").textContent = s.layers ? "레이어 " + (s.layer || 0) + "/" + s.layers : "";
+    $("times").textContent = busy ? "경과 " + fmtTime(s.elapsed) + (s.remaining != null ? " · 남은 시간 " + fmtTime(s.remaining) : "") : "";
     if (s.thumbnail && $("thumb").dataset.src !== s.thumbnail) {
       $("thumb").dataset.src = s.thumbnail;
       $("thumb").src = s.thumbnail;
@@ -1517,11 +1562,11 @@ PAGE_HTML = """<!doctype html>
 
     // Tools and temperatures
     const activeTool = s.tools.findIndex(t => t.heater === s.active_tool);
-    segment($("tools"), s.tools.map((t, i) => "Tool " + (i + 1)), activeTool,
+    segment($("tools"), s.tools.map((t, i) => "툴헤드 " + (i + 1)), activeTool,
             i => command({ cmd: "tool", index: i }));
     [...$("tools").children].forEach(b => b.disabled = busy);
-    const rows = s.tools.map((t, i) => ({ label: "Tool " + (i + 1), heater: t.heater, t, active: i === activeTool }))
-      .concat([{ label: "Bett", heater: "heater_bed", t: s.bed, active: false }]);
+    const rows = s.tools.map((t, i) => ({ label: "툴헤드 " + (i + 1), heater: t.heater, t, active: i === activeTool }))
+      .concat([{ label: "베드", heater: "heater_bed", t: s.bed, active: false }]);
     const temps = $("temps");
     if (temps.childElementCount !== rows.length * 3) {
       temps.innerHTML = "";
@@ -1530,7 +1575,7 @@ PAGE_HTML = """<!doctype html>
         label.className = "tlabel";
         const value = document.createElement("span");
         const input = document.createElement("input");
-        input.type = "number"; input.min = 0; input.step = 5; input.title = "Zieltemperatur, Enter zum Setzen";
+        input.type = "number"; input.min = 0; input.step = 5; input.title = "목표 온도를 입력하고 Enter 키를 누르세요.";
         input.dataset.heater = r.heater;
         input.onkeydown = e => { if (e.key === "Enter") { command({ cmd: "temp", heater: r.heater, target: Number(input.value) }); input.blur(); } };
         temps.append(label, value, input);
@@ -1546,8 +1591,8 @@ PAGE_HTML = """<!doctype html>
 
     // Motion
     document.querySelectorAll("[data-axis], [data-extrude], #home").forEach(b => b.disabled = busy);
-    $("homed").textContent = s.homed ? "Referenziert: " + s.homed.toUpperCase() : "Nicht referenziert";
-    segment($("steps"), ["10 mm", "1 mm", "0,1 mm"], [10, 1, 0.1].indexOf(step), i => { step = [10, 1, 0.1][i]; render(state); });
+    $("homed").textContent = s.homed ? "원점 확인 완료 (" + s.homed.toUpperCase() + ")" : "원점 미확인";
+    segment($("steps"), ["10 mm", "1 mm", "0.1 mm"], [10, 1, 0.1].indexOf(step), i => { step = [10, 1, 0.1][i]; render(state); });
 
     // Filament slots
     const slots = $("slots");
@@ -1567,7 +1612,7 @@ PAGE_HTML = """<!doctype html>
       sw.textContent = i + 1;
       sw.style.background = slot.exists ? "#" + slot.color.slice(0, 6) : "transparent";
       sw.style.color = slot.exists ? textColor(slot.color) : "inherit";
-      d.querySelector(".type").textContent = slot.exists ? slot.type : "leer";
+      d.querySelector(".type").textContent = slot.exists ? slot.type : "비어 있음";
       const sub = slot.sub_type && slot.sub_type !== "NONE" ? slot.sub_type : "";
       d.querySelector(".sub").textContent = [slot.vendor, sub].filter(Boolean).join(" · ");
     });
@@ -1575,16 +1620,14 @@ PAGE_HTML = """<!doctype html>
     // Cameras
     segment($("cams"), s.cameras.map(c => c.name), camIndex, i => { camIndex = i; nextFrame(); });
     $("cams").hidden = s.cameras.length < 2;
-    if (!s.cameras.length) $("camview").textContent = "Keine Kamera gefunden";
-    else if (camOn && !camLoading) nextFrame();
+    if (hasCamera && camOn && !camLoading) nextFrame();
 
     $("message").textContent = s.message || "";
   }
 
   // Camera: load the next snapshot once the previous one has arrived
-  const cam = $("cam");
   function nextFrame() {
-    const cams = state ? state.cameras : [];
+    const cams = state && state.connected ? state.cameras : [];
     if (!camOn || !cams.length) return;
     const url = cams[camIndex % cams.length].url;
     camLoading = true;
@@ -1594,7 +1637,7 @@ PAGE_HTML = """<!doctype html>
   cam.onerror = () => { camLoading = false; setTimeout(nextFrame, 2000); };
   $("camtoggle").onclick = () => {
     camOn = !camOn;
-    $("camtoggle").textContent = camOn ? "Stopp" : "Start";
+    $("camtoggle").textContent = camOn ? "정지" : "시작";
     if (camOn) nextFrame();
   };
 
@@ -1603,12 +1646,12 @@ PAGE_HTML = """<!doctype html>
   $("cancel").onclick = () => {
     if (Date.now() - cancelArmed < 3000) {
       cancelArmed = 0;
-      $("cancel").textContent = "Abbrechen";
+      $("cancel").textContent = "취소";
       command({ cmd: "cancel" });
     } else {
       cancelArmed = Date.now();
-      $("cancel").textContent = "Wirklich abbrechen?";
-      setTimeout(() => { $("cancel").textContent = "Abbrechen"; }, 3000);
+      $("cancel").textContent = "인쇄를 취소할까요?";
+      setTimeout(() => { $("cancel").textContent = "취소"; }, 3000);
     }
   };
   $("home").onclick = () => command({ cmd: "home" });

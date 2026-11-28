@@ -50,7 +50,7 @@ Das Plugin `u1_moonraker_agent.py` bindet den Snapmaker U1 per LAN an OrcaSlicer
 
 - **Sync-Knopf im Filament-Bereich** drücken. Ab OrcaSlicer 2.5 Beta weist das Plugin danach jedem Slot automatisch das passende Profil zu, z. B. Snapmaker PLA SnapSpeed oder PETG HF. Es richtet sich nach Hersteller, Typ, Untertyp und Farbe der Spule.
 - Gibt es kein Profil des Herstellers, nimmt es ein Generic-Profil mit demselben Untertyp, z. B. Generic PLA Silk.
-- Der Knopf **„Profile zuweisen“** im Tab „U1“ macht dasselbe, ohne neu zu synchronisieren.
+- Der Knopf **„프리셋 지정“** (Profile zuweisen) im Tab „U1“ macht dasselbe, ohne neu zu synchronisieren.
 - Hat ein Filament-Profil ungespeicherte Änderungen, fragt OrcaSlicer wie gewohnt, was damit passieren soll.
 - In der Alpha geht das automatische Zuweisen nicht. Dort die Profile einmal von Hand wählen, danach ordnet der Sync die Slots ihnen zu.
 - Die Slot-Zuordnung im Druckdialog funktioniert unabhängig davon.
@@ -60,6 +60,7 @@ Das Plugin `u1_moonraker_agent.py` bindet den Snapmaker U1 per LAN an OrcaSlicer
 - **Druckauftrag senden** öffnen und wählen, welcher Slot welches Filament druckt.
 - Zeitraffer, Flow-Kalibrierung und Bett-Nivellierung nach Wunsch einstellen.
 - **Senden** lädt die Datei nur hoch, **Drucken** lädt hoch und startet den Druck mit den gewählten Optionen.
+- Wenn du während des Uploads den Drucker wechselst, bricht das Plugin den Druckstart ab. Auch ein Abbruch vor dem Start einer gespeicherten Datei verhindert den Druckstart.
 
 ## Plugin aktualisieren
 
@@ -70,14 +71,16 @@ kopieren (vorhandene Datei ersetzen) und OrcaSlicer neu starten. Alternativ erne
 ## Bekannte Grenzen (OrcaSlicer 2.5)
 
 - **Drucker-Sync-Knopf** (oben rechts beim Drucker): bleibt zwar beim Preset, kann die vier Düsen des U1 aber nicht abgleichen. Für Filamente den Knopf im Filament-Bereich nehmen.
-- **Profile zuweisen:** Ein Slot bekommt nur ein neues Profil, wenn er im Projekt schon ein Filament desselben Typs hat (nach dem Sync ist das so).
+- Mit **„프리셋 지정“** bekommt ein Slot nur ein neues Profil, wenn er im Projekt schon ein Filament desselben Typs hat (nach dem Sync ist das so).
 - **Kamera:** Einzelbilder (etwa 5 pro Sekunde), kein flüssiges Video.
 - **Gerät-Tab:** zeigt nur einen Extruder. Alle vier Tools gibt es im Tab „U1“.
+- Der Tab „U1“ und die Fortschrittsmeldungen des Plugins in diesem Repository sind auf Koreanisch.
 
 ## Fehlersuche
 
 - **Agent fehlt in der Liste „Drucker-Agent“:** Plugin im Plugins-Dialog aktivieren und OrcaSlicer neu starten.
 - **„Speicher muss eingelegt werden“:** Prüfen, ob im Preset der Agent „Snapmaker U1 (Moonraker)“ gespeichert ist. Ältere Workaround-Dateien müssen weg: `~/Library/Application Support/OrcaSlicer/printers/797581801.json` und `Snapmaker U1.json`.
+- Bei einem Verbindungsverlust blendet der Tab **„U1“** Status und Bedienelemente aus, bis die Statusabfrage wieder erfolgreich ist.
 - **Logs:**
   - Plugin: `~/Library/Application Support/OrcaSlicer/log/python_*.log`, Zeilen beginnen mit `[u1_moonraker]`.
   - OrcaSlicer: `debug_*.log.0` im selben Ordner.

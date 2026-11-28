@@ -39,7 +39,7 @@ When OrcaSlicer asks whether the plugin may start threads and read the sliced pr
 
 ## Filaments
 
-- Press the **sync button** in the filament area. On 2.5.0 (beta and later), each slot then gets its matching preset. The **Assign presets** button (*Profile zuweisen*) in the U1 tab does the same without re-syncing.
+- Press the **sync button** in the filament area. On 2.5.0 (beta and later), each slot then gets its matching preset. The **프리셋 지정** (Assign presets) button in the U1 tab does the same without re-syncing.
 - A preset can only be assigned when it is enabled in OrcaSlicer's filament selection. Enable the presets of the filaments you use, e.g. *Snapmaker PLA Basic @U1*. Otherwise the closest enabled preset is used.
 - A slot is only reassigned to a preset of the type it already holds. If a filament preset has unsaved changes, OrcaSlicer asks first, as usual.
 
@@ -57,13 +57,15 @@ If not, fix the network first – the plugin talks to exactly this endpoint.
 
 - **Agent missing in the "Printer agent" list:** enable the plugin in the Plugins dialog and restart OrcaSlicer.
 - **"Storage must be inserted":** check that the preset has the agent *Snapmaker U1 (Moonraker)* saved. Remove older workaround files: `~/Library/Application Support/OrcaSlicer/printers/797581801.json` and `Snapmaker U1.json`.
+- The **U1** tab hides printer status and controls while it retries a lost connection. They return when the status poll succeeds.
+- Switching printers during an upload stops the start request. Canceling a stored-file print before it starts also stops the request.
 
 ## Known limits
 
 - The **Device** tab shows one extruder. OrcaSlicer 2.5 draws at most two, and reporting four crashes it. All four toolheads are in the U1 tab.
 - The **printer sync** button cannot match the U1's four nozzles. It keeps your printer preset.
 - The camera shows snapshots (about 5 per second), not video.
-- The plugin's UI text is German.
+- The U1 tab and the plugin's progress messages in this repository use Korean.
 
 ## Logs
 
