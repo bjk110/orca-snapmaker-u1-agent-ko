@@ -3,10 +3,10 @@
 # dependencies = []
 #
 # [tool.orcaslicer.plugin]
-# name = "Snapmaker U1 Agent"
+# name = "orca-snapmaker-u1-agent-ko"
 # description = "Moonraker를 통해 Snapmaker U1의 LAN 인쇄, 타임랩스, 유량 보정, 베드 레벨링, 필라멘트 슬롯 동기화를 지원합니다. U1 탭에서 프린터 상태와 카메라를 확인할 수 있습니다."
 # author = "dr-apple"
-# version = "0.6.2"
+# version = "0.1.0"
 # ///
 """Printer agent for the Snapmaker U1 (OrcaSlicer 2.5 printer-agent API).
 
@@ -50,7 +50,7 @@ pa = orca.printer_agent
 
 AGENT_ID = "u1_moonraker"
 AGENT_NAME = "Snapmaker U1 (Moonraker)"
-AGENT_VERSION = "0.6.2"
+AGENT_VERSION = "0.1.0"
 # model_id of the Snapmaker U1 in Orca's Snapmaker vendor profile
 MODEL_ID = "797581801"
 DEFAULT_PORT = 7125
@@ -102,6 +102,16 @@ def log(msg):
 
 
 class Cancelled(Exception):
+    pass
+
+
+class MoonrakerHTTPError(RuntimeError):
+    def __init__(self, status, path, message):
+        self.status = status
+        super().__init__(f"HTTP {status} for {path}: {message}")
+
+
+class PrinterNotReady(RuntimeError):
     pass
 
 
@@ -217,7 +227,7 @@ class Moonraker:
                 message = json.loads(data)["error"]["message"]
             except (ValueError, KeyError, TypeError):
                 message = data[:200].decode(errors="replace")
-            raise RuntimeError(f"HTTP {resp.status} for {path}: {message}")
+            raise MoonrakerHTTPError(resp.status, path, message)
         return json.loads(data).get("result", {}) if data else {}
 
     def query(self, objects):
@@ -519,17 +529,49 @@ def job_thumbnail_url(client, filename):
     return f"{scheme}://{client.host}:{client.port}/server/files/gcodes/{urllib.parse.quote(path)}"
 
 
-def preset_print_host():
+def preset_print_host(preset=None):
     """The edited printer preset's print host as a bare host name or IP."""
     try:
-        preset = orca.host.preset_bundle().current_printer_preset()
-        value = _preset_value(preset, "print_host")
+        if preset is None:
+            preset = orca.host.preset_bundle().current_printer_preset()
+        value = _preset_value(preset, "print_host").strip()
+        if "://" not in value:
+            value = "http://" + value
+        return urllib.parse.urlsplit(value).hostname or ""
     except Exception as e:
         log(f"cannot read print host from preset: {e}")
         return ""
-    if "://" not in value:
-        value = "http://" + value
-    return urllib.parse.urlsplit(value.strip()).hostname or ""
+
+
+def idle_page_connection():
+    """Read the current host preset while Orca has no connection worker for this page."""
+    try:
+        preset = orca.host.preset_bundle().current_printer_preset()
+        if _preset_value(preset, "printer_agent") == AGENT_ID:
+            host = preset_print_host(preset)
+            return {"agent": True, "connected": False, "host": host,
+                    "connection": "idle" if host else "missing_host"}
+    except Exception:
+        pass  # Orca can open the tab before a printer preset is available.
+    return {"agent": False, "connected": False}
+
+
+def connection_failure(error):
+    if isinstance(error, PrinterNotReady):
+        return str(error)
+    if isinstance(error, MoonrakerHTTPError):
+        if error.status in (401, 403):
+            return f"Moonraker가 접근을 거부했습니다 (HTTP {error.status}). 인증 설정을 확인하세요."
+        return f"Moonraker가 상태 요청에 오류를 반환했습니다 (HTTP {error.status})."
+    if isinstance(error, PermissionError):
+        return "플러그인의 네트워크 접근 권한을 확인하세요."
+    if isinstance(error, ssl.SSLError):
+        return "보안 연결에 실패했습니다. 프린터의 HTTPS 설정을 확인하세요."
+    if isinstance(error, socket.gaierror):
+        return "호스트 이름을 찾을 수 없습니다. 프린터 주소를 확인하세요."
+    if isinstance(error, OSError):
+        return "프린터 응답 없음. 전원과 네트워크 연결을 확인하세요."
+    return "프린터 상태를 읽지 못했습니다. Moonraker 상태와 플러그인 로그를 확인하세요."
 
 
 def _rgb(color):
@@ -667,32 +709,33 @@ def can_assign_presets():
 
 
 def plan_slot_presets(trays, catalog, assigned):
-    """[(1-based slot, preset name)] for the slots whose assignment should change.
-
-    assigned is the project's filament preset per slot. The host's sync gives the project either
-    one filament per printer slot or one per loaded slot; any other count means the project's
-    filaments do not mirror the printer, and nothing is planned. A slot is only reassigned to a
-    preset of the type it already has, so a slot that does not hold that spool stays as it is.
-    """
+    """Plan host updates and feedback by physical slot. Orca may omit empty slots in the project."""
     loaded = [t for t in trays if t["exists"]]
-    if len(assigned) == len(trays):
-        pairs = [(t["slot"] + 1, t) for t in loaded]
-    elif len(assigned) == len(loaded):
-        pairs = [(i + 1, t) for i, t in enumerate(loaded)]
-    else:
-        log(f"preset assignment skipped: {len(assigned)} project filaments for {len(trays)} slots")
-        return []
+    full = len(assigned) == len(trays)
+    results = {}
+    if not full and len(assigned) != len(loaded):
+        return [], {t["slot"]: "슬롯 수 불일치 · 필라멘트를 먼저 동기화하세요." for t in loaded}
     types = {p["name"]: p["type"] for p in catalog}
     plan = []
-    for slot, tray in pairs:
-        current = assigned[slot - 1]
-        if types.get(current) != tray["type"]:
-            log(f"slot {slot}: project has {current!r}, printer {tray['type']}; left alone")
+    for i, tray in enumerate(loaded):
+        physical = tray["slot"]
+        project = physical + 1 if full else i + 1
+        current = assigned[project - 1]
+        material = types.get(current)
+        if not material:
+            results[physical] = f"프로젝트 재질 확인 필요 · {current or '프리셋 미선택'}"
+            continue
+        if material != tray["type"]:
+            results[physical] = f"재질 불일치 · 프로젝트 {material} / 장착 {tray['type']}"
             continue
         name = match_slot_preset(tray, catalog)
-        if name and name != current:
-            plan.append((slot, name))
-    return plan
+        if not name:
+            results[physical] = "사용 가능한 호환 프리셋 없음"
+        elif name == current:
+            results[physical] = f"이미 일치 · {name}"
+        else:
+            plan.append((physical, project, name))
+    return plan, results
 
 
 # ---------------------------------------------------------------------------
@@ -773,6 +816,7 @@ class U1Agent(pa.PrinterAgentBase):
         self.dev_ip = ""
         self.dev_name = "Snapmaker U1"
         self.version = ""
+        self.preset_lock = threading.Lock()
         self._clear_connection_state()
         # Read on host-thread calls, matched against the slots in every status push: the host's
         # filament sync reads the slots from the push before the one its own request triggers
@@ -870,6 +914,20 @@ class U1Agent(pa.PrinterAgentBase):
         self.status = {}
         self.cameras = []
         self.thumbnail_url = ""
+        self.connection = "connecting"
+        self.last_failure = ""
+        self._clear_preset_results()
+
+    def _clear_preset_results(self):
+        self.preset_trays = None
+        self.preset_results = {}
+        self.preset_message = ""
+        self.preset_busy = False
+
+    def _cache_status(self, status):
+        if self.preset_trays is not None and self.preset_trays != build_trays(status.get("print_task_config") or {}):
+            self._clear_preset_results()
+        self.status = status
 
     def connect_printer(self, params):
         log(f"connect_printer dev_id={params.dev_id!r} host={params.host!r} port={params.port!r}")
@@ -890,6 +948,9 @@ class U1Agent(pa.PrinterAgentBase):
                              name=f"{AGENT_ID}-status", daemon=True).start()
         except PermissionError:
             log("thread permission denied or still pending; allow it and reconnect")
+            with self.lock:
+                if self._current(generation):
+                    self.connection = "thread_permission"
             return FAILED
         return OK
 
@@ -920,8 +981,14 @@ class U1Agent(pa.PrinterAgentBase):
             try:
                 if not connected:
                     info = client.request("GET", "/printer/info")
+                    printer_state = info.get("state")
+                    if printer_state and printer_state != "ready":
+                        label = {"startup": "시작 중", "shutdown": "정지됨", "error": "오류"}.get(printer_state, printer_state)
+                        raise PrinterNotReady(f"Moonraker 연결됨 · 프린터 펌웨어 {label}")
                     cameras = printer_cameras(client)
                 status = client.query(STATUS_OBJECTS)
+                if not status:
+                    raise PrinterNotReady("Moonraker에서 프린터 상태를 기다리는 중입니다.")
                 filename = (status.get("print_stats") or {}).get("filename") or ""
                 thumbnail_changed = filename != thumbnail_for
                 if thumbnail_changed:
@@ -933,8 +1000,10 @@ class U1Agent(pa.PrinterAgentBase):
                         self.dev_name = info.get("hostname") or self.dev_name
                         self.version = info.get("software_version", "")
                         self.cameras = cameras
-                    self.status = status
-                    self.connected = bool(status)
+                    self._cache_status(status)
+                    self.connected = True
+                    self.connection = "ready"
+                    self.last_failure = ""
                     if thumbnail_changed:
                         self.thumbnail_url = thumbnail_url
                         thumbnail_for = filename
@@ -952,6 +1021,8 @@ class U1Agent(pa.PrinterAgentBase):
                     if not self._current(generation):
                         return
                     self._clear_connection_state()
+                    self.connection = "retrying"
+                    self.last_failure = connection_failure(e)
                 connected = False
                 thumbnail_for = None
                 if str(e) != last_error:
@@ -988,45 +1059,70 @@ class U1Agent(pa.PrinterAgentBase):
         with self.lock:
             if client is not self.client:
                 return False
-            self.status = {**self.status, "print_task_config": task_config}
+            self._cache_status({**self.status, "print_task_config": task_config})
             self.known_filaments = known
         log(f"filament sync: {[(t['slot'], t['type'], match_filament_id(t, known)) for t in trays if t['exists']]}")
         self._push_status()
         if can_assign_presets():
-            self._assign_after_sync(trays, filament_catalog())
+            self._queue_preset_assignment(client, trays, filament_catalog())
         return True
 
     # Preset assignment (OrcaSlicer 2.5 beta): the host's sync can only pick the project's
     # filaments or "Generic <type>", so each synced slot then gets its best preset by name
-    def _assign_after_sync(self, trays, catalog):
-        def run():
-            # Let the host finish applying its own sync first
-            time.sleep(SYNC_SETTLE)
-            try:
-                # Off the host thread, but the host is done changing the list by now
-                assigned = list(orca.host.preset_bundle().current_filament_preset_names())
-            except Exception as e:
-                log(f"preset assignment skipped: {e}")
+    def _queue_preset_assignment(self, client, trays, catalog, assigned=None):
+        with self.lock:
+            if client is not self.client or trays != build_trays(self.status.get("print_task_config") or {}):
                 return
-            self._assign_presets(plan_slot_presets(trays, catalog, assigned))
+            # Each request owns its snapshot. Disconnects, spool changes and newer requests invalidate it.
+            self.preset_trays = trays
+            self.preset_results = {}
+            self.preset_message = "프리셋 지정 중…"
+            self.preset_busy = True
 
-        self._async(run)
-
-    def _assign_presets(self, plan):
-        """Select each planned preset for its slot. Plugin thread only: the call blocks until the
-        host has switched the slot, including any prompt about unsaved filament edits."""
-        if not plan:
-            self.page_message = "변경할 필라멘트 프리셋이 없습니다."
-            return
-        done = []
-        for slot, name in plan:
+        def run():
+            if assigned is None:
+                time.sleep(SYNC_SETTLE)  # Let Orca finish applying its own filament sync.
+            results = {}
+            message = ""
             try:
-                orca.host.preset.filament.begin_update(slot_number=slot, preset_name=name)
-                done.append(f"{slot}번 슬롯 → {name}")
-                log(f"slot {slot} -> {name}")
+                # begin_update may wait for a user prompt. Serialize edits without blocking the page poll.
+                with self.preset_lock:
+                    if trays is not self.preset_trays:
+                        return
+                    names = assigned
+                    if names is None:
+                        names = list(orca.host.preset_bundle().current_filament_preset_names())
+                    plan, results = plan_slot_presets(trays, catalog, names)
+                    self._apply_slot_presets(trays, plan, results)
+                    message = "최근 프리셋 지정 결과" if results else "장착된 필라멘트가 없습니다."
             except Exception as e:
-                log(f"slot {slot} -> {name} failed: {e}")
-        self.page_message = "프리셋 지정 완료 · " + ", ".join(done) if done else "프리셋을 지정하지 못했습니다. 로그를 확인하세요."
+                message = "프리셋을 확인하지 못했습니다. 플러그인 로그를 확인하세요."
+                log(f"preset assignment failed: {e}")
+            with self.lock:
+                if trays is self.preset_trays:
+                    self.preset_results = results
+                    self.preset_message = message
+                    self.preset_busy = False
+
+        try:
+            self._async(run)
+        except (RuntimeError, OSError) as e:
+            with self.lock:
+                if trays is self.preset_trays:
+                    self.preset_message = "프리셋 지정을 시작하지 못했습니다. 플러그인의 스레드 권한을 확인하세요."
+                    self.preset_busy = False
+            log(f"cannot start preset assignment: {e}")
+
+    def _apply_slot_presets(self, trays, plan, results):
+        for physical, project, name in plan:
+            if trays is not self.preset_trays:
+                return
+            try:
+                orca.host.preset.filament.begin_update(slot_number=project, preset_name=name)
+                results[physical] = f"적용됨 · {name}"
+            except Exception as e:
+                results[physical] = f"적용 실패 · {name}"
+                log(f"physical slot {physical + 1}, project slot {project} -> {name} failed: {e}")
 
     # Commands from the device tab (Bambu JSON)
     def send_message(self, dev_id, json_str, qos, flag):
@@ -1110,8 +1206,13 @@ class U1Agent(pa.PrinterAgentBase):
             connected = self.connected
             status = self.status if connected else {}
             name, host, version = self.dev_name, self.dev_ip, self.version
+            client = self.client
+            connection, last_failure = self.connection, self.last_failure
             thumbnail, cameras = self.thumbnail_url, self.cameras
             message = self.page_message
+            preset_results, preset_message, preset_busy = self.preset_results, self.preset_message, self.preset_busy
+        if client is None and not connected:
+            return idle_page_connection()
         stats = status.get("print_stats") or {}
         info = stats.get("info") or {}
         progress = (status.get("virtual_sdcard") or {}).get("progress") or 0
@@ -1120,8 +1221,8 @@ class U1Agent(pa.PrinterAgentBase):
         remaining = elapsed / progress * (1 - progress) if state == "printing" and 0 < progress < 1 else None
         toolhead = status.get("toolhead") or {}
         tools = [
-            {"heater": name, "temp": status[name].get("temperature"), "target": status[name].get("target")}
-            for name in TOOL_HEATERS if name in status
+            {"index": i, "heater": name, "temp": status[name].get("temperature"), "target": status[name].get("target")}
+            for i, name in enumerate(TOOL_HEATERS) if name in status
         ]
         bed = status.get("heater_bed") or {}
         task_config = status.get("print_task_config") or {}
@@ -1137,12 +1238,16 @@ class U1Agent(pa.PrinterAgentBase):
                 "sub_type": at("filament_sub_type", i),
                 "vendor": at("filament_vendor", i),
                 "color": normalize_color(at("filament_color_rgba", i)),
+                "preset_result": preset_results.get(i, ""),
             }
             for i, present in enumerate(task_config.get("filament_exist") or [])
         ]
         return {
             "agent": True,
             "connected": connected,
+            "connection": connection,
+            "last_failure": last_failure,
+            "port": client.port if client is not None else None,
             "name": name,
             "host": host,
             "version": version,
@@ -1161,6 +1266,8 @@ class U1Agent(pa.PrinterAgentBase):
             "thumbnail": thumbnail,
             "cameras": cameras,
             "message": message,
+            "preset_message": preset_message,
+            "preset_busy": preset_busy,
         }
 
     def page_command(self, data):
@@ -1197,7 +1304,7 @@ class U1Agent(pa.PrinterAgentBase):
                 index = int(data.get("index", -1))
                 if not 0 <= index < len(TOOL_HEATERS):
                     raise ValueError("지원하지 않는 툴헤드입니다.")
-                label = f"툴헤드 {index + 1} 선택"
+                label = f"{index + 1}번 툴헤드로 교체"
                 action = lambda: client.gcode(f"T{index}")
             elif cmd == "jog":
                 axis = data.get("axis")
@@ -1234,21 +1341,20 @@ class U1Agent(pa.PrinterAgentBase):
     def _page_assign_presets(self):
         """Plan preset assignment on the UI thread and apply it on a plugin thread."""
         if not can_assign_presets():
-            self.page_message = "프리셋을 지정하려면 OrcaSlicer 2.5 베타 이상이 필요합니다."
+            self.preset_message = "프리셋을 지정하려면 OrcaSlicer 2.5 베타 이상이 필요합니다."
             return
         with self.lock:
+            client = self.client
             trays = build_trays(self.status.get("print_task_config") or {})
         if not trays:
-            self.page_message = "프린터에서 필라멘트 슬롯 정보를 가져오지 못했습니다."
+            self.preset_message = "프린터에서 필라멘트 슬롯 정보를 가져오지 못했습니다."
             return
         try:
             assigned = list(orca.host.preset_bundle().current_filament_preset_names())
         except Exception as e:
-            self.page_message = f"프리셋을 지정하지 못했습니다. {e}"
+            self.preset_message = f"프리셋을 지정하지 못했습니다. {e}"
             return
-        plan = plan_slot_presets(trays, filament_catalog(), assigned)
-        self.page_message = "프리셋 지정 중…"
-        self._async(lambda: self._assign_presets(plan))
+        self._queue_preset_assignment(client, trays, filament_catalog(), assigned)
 
     # Jobs
     def _upload_job(self, params, update_fn, cancel_fn):
@@ -1387,10 +1493,12 @@ PAGE_HTML = """<!doctype html>
   body { margin: 0; padding: 12px; font-family: var(--orca-font, system-ui); font-size: 13px;
          background: var(--orca-bg); color: var(--orca-fg); }
   .grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(330px, 1fr); gap: 12px;
-          height: calc(100vh - 24px); }
-  .col { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
-  .card { border: 1px solid var(--orca-border); border-radius: 8px; padding: 12px; }
-  .head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+          grid-template-areas: "camera panel" "job panel"; grid-template-rows: 1fr auto;
+          min-height: calc(100vh - 24px); }
+  .grid.busy { grid-template-areas: "job job" "camera panel"; grid-template-rows: auto 1fr; }
+  .col { grid-area: panel; display: flex; flex-direction: column; gap: 12px; }
+  .card { min-width: 0; overflow-wrap: anywhere; border: 1px solid var(--orca-border); border-radius: 8px; padding: 12px; }
+  .head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
   .head h3 { margin: 0; font-size: 13px; font-weight: 600; }
   .grow { flex: 1; }
   .muted { color: var(--orca-muted); }
@@ -1400,13 +1508,19 @@ PAGE_HTML = """<!doctype html>
   .seg { display: inline-flex; border: 1px solid var(--orca-border); border-radius: 6px; overflow: hidden; }
   .seg button { border: 0; border-radius: 0; background: transparent; color: inherit; padding: 4px 10px; }
   .seg button.on { background: var(--orca-accent); color: var(--orca-accent-fg); }
-  .camcard { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .camcard { grid-area: camera; min-height: 0; display: flex; flex-direction: column; }
   .camview { flex: 1; min-height: 160px; background: #000; border-radius: 6px; overflow: hidden;
              display: flex; align-items: center; justify-content: center; color: #888; }
-  .camview img { width: 100%; height: 100%; object-fit: contain; }
+  .camview { position: relative; }
+  .camview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  .jobcard { grid-area: job; }
+  .jobsummary, .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .jobsummary { flex: 1 1 230px; min-width: 0; }
+  #filename { font-weight: 600; }
   .job { display: flex; gap: 12px; align-items: center; }
   .thumb { width: 96px; height: 96px; border-radius: 6px; border: 1px solid var(--orca-border);
            object-fit: contain; flex: none; }
+  .busy .thumb { width: 48px; height: 48px; }
   .badge { padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 600;
            border: 1px solid var(--orca-border); }
   .badge.active { background: var(--orca-accent); color: var(--orca-accent-fg); border-color: transparent; }
@@ -1416,53 +1530,75 @@ PAGE_HTML = """<!doctype html>
   .temps { display: grid; grid-template-columns: auto 1fr auto; gap: 6px 10px; align-items: center; }
   .temps input { width: 64px; }
   .tlabel.active { color: var(--orca-accent); font-weight: 600; }
-  .controls { display: flex; gap: 16px; align-items: center; justify-content: center; margin-top: 12px; }
+  #manual { border-top: 1px solid var(--orca-border); margin-top: 12px; padding-top: 10px; }
+  #manual summary { cursor: pointer; font-weight: 600; }
+  #tools { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; }
+  #tools button:disabled.on { opacity: 1; font-weight: 600; }
+  .controls, .distances { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: center; }
+  .distances { margin-top: 10px; }
   .pad { display: grid; grid-template-columns: repeat(3, 40px); grid-template-rows: repeat(3, 40px); gap: 4px; }
   .pad button, .stack button { padding: 0; width: 40px; height: 40px; }
+  .stack button[data-extrude] { width: auto; padding: 0 8px; }
   .stack { display: flex; flex-direction: column; gap: 4px; align-items: center; }
-  .slots { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .filaments { container-type: inline-size; }
+  .slots { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  @container (min-width: 420px) {
+    .slots { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
+  #preset-message:not(:empty) { color: var(--orca-muted); margin-bottom: 8px; }
   .slot { border: 1px solid var(--orca-border); border-radius: 8px; padding: 10px 4px; text-align: center; }
   .slot.active { border-color: var(--orca-accent); box-shadow: 0 0 0 1px var(--orca-accent); }
   .swatch { width: 40px; height: 40px; border-radius: 50%; margin: 0 auto 6px; display: flex;
             align-items: center; justify-content: center; font-weight: 700; border: 1px solid var(--orca-border); }
   .slot .type { font-weight: 600; }
   .slot .sub { font-size: 11px; }
+  .result:not(:empty) { margin-top: 6px; border-top: 1px solid var(--orca-border); padding-top: 6px; }
   .notice { padding: 40px 20px; text-align: center; }
+  .notice h3 { margin: 0; }
+  .notice p { margin: 8px 0 0; }
+  @media (max-width: 760px) {
+    .grid, .grid.busy { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto auto;
+                        grid-template-areas: "job" "camera" "panel"; }
+    .camview { min-height: clamp(160px, 48vw, 320px); }
+  }
   #message { min-height: 1.2em; }
 </style></head>
 <body>
-<div id="notice" class="card notice" hidden></div>
+<div id="notice" class="card notice" role="status" hidden>
+  <h3 id="notice-title"></h3><p id="notice-host"></p><p id="notice-hint" class="muted"></p>
+</div>
 <div id="main" class="grid" hidden>
-  <div class="col">
+    <div class="card jobcard">
+      <div class="head"><h3>인쇄 작업</h3><span id="badge" class="badge"></span>
+        <div class="jobsummary"><span id="filename"></span><strong id="pct"></strong><span id="eta"></span></div>
+        <div class="actions">
+        <button id="pause" data-cmd="pause">일시 정지</button>
+        <button id="resume" data-cmd="resume">재개</button>
+        <button id="cancel">취소</button></div></div>
+      <div class="job">
+        <img id="thumb" class="thumb" alt="인쇄 작업 미리보기" hidden>
+        <div class="grow">
+          <div class="bar"><div id="bar"></div></div>
+          <div class="row muted"><span id="layer"></span>
+            <span id="times"></span></div>
+        </div>
+      </div>
+    </div>
     <div class="card camcard">
       <div class="head"><h3>카메라</h3><span class="grow"></span><span id="cams" class="seg"></span>
         <button id="camtoggle">정지</button></div>
       <div class="camview"><img id="cam" alt="프린터 카메라" hidden><span id="cam-empty">카메라를 찾을 수 없습니다.</span></div>
     </div>
-    <div class="card">
-      <div class="head"><h3>인쇄 작업</h3><span id="badge" class="badge"></span><span class="grow"></span>
-        <button id="pause" data-cmd="pause">일시 정지</button>
-        <button id="resume" data-cmd="resume">재개</button>
-        <button id="cancel">취소</button></div>
-      <div class="job">
-        <img id="thumb" class="thumb" alt="인쇄 작업 미리보기" hidden>
-        <div class="grow">
-          <div id="filename" style="font-weight:600"></div>
-          <div class="bar"><div id="bar"></div></div>
-          <div class="row muted"><span id="pct"></span><span class="grow"></span><span id="layer"></span>
-            <span id="times"></span></div>
-        </div>
-      </div>
-    </div>
-  </div>
   <div class="col">
     <div class="card">
-      <div class="head"><h3 id="title">프린터 제어</h3><span class="grow"></span><span id="tools" class="seg"></span></div>
+      <div class="head"><h3 id="title">프린터 제어</h3></div>
       <div class="temps" id="temps"></div>
+      <details id="manual" open><summary>수동 제어</summary>
+      <div id="tools" role="group" aria-label="툴헤드 교체"></div>
       <div class="controls">
-        <div class="stack"><span class="muted">압출기</span>
-          <button data-extrude="-1" title="필라멘트 후퇴">E−</button>
-          <button data-extrude="1" title="필라멘트 압출">E+</button></div>
+        <div class="stack"><span class="muted">필라멘트</span>
+          <button data-extrude="-1">1 mm 후퇴</button>
+          <button data-extrude="1">1 mm 압출</button></div>
         <div class="pad">
           <span></span><button data-axis="Y" data-dir="1">Y+</button><span></span>
           <button data-axis="X" data-dir="-1">X−</button><button id="home" title="원점 복귀">⌂</button>
@@ -1473,13 +1609,16 @@ PAGE_HTML = """<!doctype html>
           <button data-axis="Z" data-dir="1" title="Z축 양의 방향으로 이동">Z+</button>
           <button data-axis="Z" data-dir="-1" title="Z축 음의 방향으로 이동">Z−</button></div>
       </div>
-      <div class="row" style="justify-content:center;margin-top:10px">
-        <span class="muted">이동 간격</span><span id="steps" class="seg"></span></div>
-      <div id="message" class="muted" style="margin-top:10px"></div>
+      <div class="distances">
+        <div class="row"><span class="muted">축 이동 간격</span><span id="steps" class="seg"></span></div>
+        <div class="row"><span class="muted">압출·후퇴 거리</span><span id="extrusion" class="seg"></span></div>
+        <span id="homed" class="muted"></span></div></details>
+      <div id="message" class="muted" role="status" style="margin-top:10px"></div>
     </div>
-    <div class="card">
-      <div class="head"><h3>필라멘트</h3><span class="grow"></span><span id="homed" class="muted"></span>
-        <button data-cmd="assign_presets" title="프로젝트의 각 슬롯에 맞는 필라멘트 프리셋 지정">프리셋 지정</button></div>
+    <div class="card filaments">
+      <div class="head"><h3>필라멘트</h3><span class="grow"></span>
+        <button id="assign" data-cmd="assign_presets" title="프로젝트의 각 슬롯에 맞는 필라멘트 프리셋 지정">프리셋 지정</button></div>
+      <div id="preset-message" role="status"></div>
       <div class="slots" id="slots"></div>
     </div>
   </div>
@@ -1489,7 +1628,7 @@ PAGE_HTML = """<!doctype html>
   const cam = $("cam");
   const STATES = { standby: "대기", printing: "인쇄 중", paused: "일시 정지", complete: "완료",
                    cancelled: "취소됨", error: "오류" };
-  let state = null, camIndex = 0, camOn = true, camLoading = false, step = 10, cancelArmed = 0;
+  let state = null, camIndex = 0, camOn = true, camLoading = false, step = 10, extrusion = 1, cancelArmed = 0;
 
   const send = obj => orca.postMessage(obj);
   const command = obj => send(Object.assign({ type: "command" }, obj));
@@ -1512,17 +1651,39 @@ PAGE_HTML = """<!doctype html>
   function segment(el, labels, active, onClick) {
     if (el.childElementCount !== labels.length) {
       el.innerHTML = "";
-      labels.forEach((label, i) => {
+      labels.forEach(() => {
         const b = document.createElement("button");
-        b.textContent = label;
-        b.onclick = () => onClick(i);
         el.appendChild(b);
       });
     }
-    [...el.children].forEach((b, i) => b.classList.toggle("on", i === active));
+    [...el.children].forEach((b, i) => {
+      if (b.textContent !== labels[i]) b.textContent = labels[i];
+      b.classList.toggle("on", i === active);
+      b.setAttribute("aria-pressed", String(i === active));
+      b.onclick = () => onClick(i);
+    });
+  }
+
+  function showConnection(s) {
+    const notices = {
+      inactive: ["U1 프린터 에이전트를 선택하세요.", "프린터 프리셋에서 Snapmaker U1 (Moonraker)를 선택하고 저장하세요."],
+      missing_host: ["프린터 주소 미설정", "준비 탭 → 프린터 이름 옆 Wi-Fi 아이콘 → 호스트 이름, IP 또는 URL에 U1 주소를 입력하세요."],
+      idle: ["프린터 연결 대기", "장치 탭에서 이 프린터를 선택해 연결하세요."],
+      connecting: ["프린터에 연결하는 중…", "Moonraker 응답을 기다리고 있습니다."],
+      retrying: ["자동 재연결 중", s.last_failure],
+      thread_permission: ["연결에 필요한 권한이 없습니다.", "플러그인 설정에서 스레드 실행을 허용한 뒤 다시 연결하세요."]
+    };
+    const [title, hint] = notices[s.agent ? s.connection : "inactive"] || notices.connecting;
+    let host = s.host || "";
+    if (host && s.port) host = (host.includes(":") && !host.startsWith("[") ? "[" + host + "]" : host) + ":" + s.port;
+    $("notice-title").textContent = title;
+    $("notice-host").hidden = !host;
+    $("notice-host").textContent = host ? "접속 대상 · " + host : "";
+    $("notice-hint").textContent = hint || "";
   }
 
   function render(s) {
+    const wasReady = state && state.connected;
     state = s;
     const ready = s.agent && s.connected;
     $("notice").hidden = ready;
@@ -1535,12 +1696,12 @@ PAGE_HTML = """<!doctype html>
       camLoading = false;
     }
     if (!ready) {
-      $("notice").textContent = s.agent
-        ? "프린터에 연결하는 중…"
-        : "프린터 프리셋의 프린터 에이전트 항목에서 Snapmaker U1 (Moonraker)를 선택하세요.";
+      showConnection(s);
       return;
     }
     const busy = s.state === "printing" || s.state === "paused";
+    if (!wasReady || $("main").classList.contains("busy") !== busy) $("manual").open = !busy;
+    $("main").classList.toggle("busy", busy);
     $("title").textContent = s.name + " · " + s.host;
 
     // Job
@@ -1550,7 +1711,10 @@ PAGE_HTML = """<!doctype html>
     $("bar").style.width = Math.round(s.progress * 100) + "%";
     $("pct").textContent = Math.round(s.progress * 100) + "%";
     $("layer").textContent = s.layers ? "레이어 " + (s.layer || 0) + "/" + s.layers : "";
-    $("times").textContent = busy ? "경과 " + fmtTime(s.elapsed) + (s.remaining != null ? " · 남은 시간 " + fmtTime(s.remaining) : "") : "";
+    $("times").textContent = busy ? "경과 " + fmtTime(s.elapsed) : "";
+    $("eta").textContent = busy && s.remaining != null ? "남은 시간 " + fmtTime(s.remaining) : "";
+    $("pct").hidden = !s.filename && !busy;
+    document.querySelector(".job").hidden = !s.filename && !busy;
     if (s.thumbnail && $("thumb").dataset.src !== s.thumbnail) {
       $("thumb").dataset.src = s.thumbnail;
       $("thumb").src = s.thumbnail;
@@ -1562,59 +1726,70 @@ PAGE_HTML = """<!doctype html>
 
     // Tools and temperatures
     const activeTool = s.tools.findIndex(t => t.heater === s.active_tool);
-    segment($("tools"), s.tools.map((t, i) => "툴헤드 " + (i + 1)), activeTool,
-            i => command({ cmd: "tool", index: i }));
-    [...$("tools").children].forEach(b => b.disabled = busy);
-    const rows = s.tools.map((t, i) => ({ label: "툴헤드 " + (i + 1), heater: t.heater, t, active: i === activeTool }))
+    const toolLabels = s.tools.map((t, i) => i === activeTool
+      ? "사용 중 · 툴헤드 " + (t.index + 1) : (t.index + 1) + "번 툴헤드로 교체");
+    segment($("tools"), toolLabels, activeTool,
+            i => command({ cmd: "tool", index: s.tools[i].index }));
+    [...$("tools").children].forEach((b, i) => b.disabled = busy || i === activeTool);
+    const rows = s.tools.map((t, i) => ({ label: "툴헤드 " + (t.index + 1), heater: t.heater, t, active: i === activeTool }))
       .concat([{ label: "베드", heater: "heater_bed", t: s.bed, active: false }]);
     const temps = $("temps");
     if (temps.childElementCount !== rows.length * 3) {
       temps.innerHTML = "";
-      rows.forEach(r => {
+      rows.forEach(() => {
         const label = document.createElement("span");
         label.className = "tlabel";
         const value = document.createElement("span");
         const input = document.createElement("input");
         input.type = "number"; input.min = 0; input.step = 5; input.title = "목표 온도를 입력하고 Enter 키를 누르세요.";
-        input.dataset.heater = r.heater;
-        input.onkeydown = e => { if (e.key === "Enter") { command({ cmd: "temp", heater: r.heater, target: Number(input.value) }); input.blur(); } };
+        input.onkeydown = e => { if (e.key === "Enter") { command({ cmd: "temp", heater: input.dataset.heater, target: Number(input.value) }); input.blur(); } };
         temps.append(label, value, input);
       });
     }
     rows.forEach((r, i) => {
       const [label, value, input] = [...temps.children].slice(i * 3, i * 3 + 3);
-      label.textContent = r.label;
+      label.textContent = r.active ? r.label + " · 사용 중" : r.label;
       label.classList.toggle("active", r.active);
       value.textContent = deg(r.t.temp) + " / " + deg(r.t.target) + " °C";
-      if (document.activeElement !== input) input.value = r.t.target == null ? "" : Math.round(r.t.target);
+      if (document.activeElement !== input || input.dataset.heater !== r.heater)
+        input.value = r.t.target == null ? "" : Math.round(r.t.target);
+      input.dataset.heater = r.heater;
+      input.setAttribute("aria-label", r.label + " 목표 온도");
     });
 
     // Motion
     document.querySelectorAll("[data-axis], [data-extrude], #home").forEach(b => b.disabled = busy);
     $("homed").textContent = s.homed ? "원점 확인 완료 (" + s.homed.toUpperCase() + ")" : "원점 미확인";
     segment($("steps"), ["10 mm", "1 mm", "0.1 mm"], [10, 1, 0.1].indexOf(step), i => { step = [10, 1, 0.1][i]; render(state); });
+    segment($("extrusion"), ["1 mm", "10 mm"], [1, 10].indexOf(extrusion), i => { extrusion = [1, 10][i]; render(state); });
+    document.querySelectorAll("[data-extrude]").forEach(b => {
+      b.textContent = extrusion + (b.dataset.extrude === "1" ? " mm 압출" : " mm 후퇴");
+    });
 
     // Filament slots
     const slots = $("slots");
+    $("assign").disabled = !!s.preset_busy;
+    $("preset-message").textContent = s.preset_message || "";
     if (slots.childElementCount !== s.slots.length) {
       slots.innerHTML = "";
       s.slots.forEach(() => {
         const d = document.createElement("div");
         d.className = "slot";
-        d.innerHTML = '<div class="swatch"></div><div class="type"></div><div class="sub muted"></div>';
+        d.innerHTML = '<div class="swatch"></div><div class="type"></div><div class="sub muted"></div><div class="result"></div>';
         slots.appendChild(d);
       });
     }
     s.slots.forEach((slot, i) => {
       const d = slots.children[i];
       const sw = d.querySelector(".swatch");
-      d.classList.toggle("active", i === activeTool);
+      d.classList.toggle("active", activeTool >= 0 && i === s.tools[activeTool].index);
       sw.textContent = i + 1;
       sw.style.background = slot.exists ? "#" + slot.color.slice(0, 6) : "transparent";
       sw.style.color = slot.exists ? textColor(slot.color) : "inherit";
       d.querySelector(".type").textContent = slot.exists ? slot.type : "비어 있음";
       const sub = slot.sub_type && slot.sub_type !== "NONE" ? slot.sub_type : "";
       d.querySelector(".sub").textContent = [slot.vendor, sub].filter(Boolean).join(" · ");
+      d.querySelector(".result").textContent = slot.preset_result || "";
     });
 
     // Cameras
@@ -1658,7 +1833,7 @@ PAGE_HTML = """<!doctype html>
   document.querySelectorAll("[data-axis]").forEach(b =>
     b.onclick = () => command({ cmd: "jog", axis: b.dataset.axis, dist: Number(b.dataset.dir) * step }));
   document.querySelectorAll("[data-extrude]").forEach(b =>
-    b.onclick = () => command({ cmd: "extrude", dist: Number(b.dataset.extrude) * (step >= 10 ? 10 : 1) }));
+    b.onclick = () => command({ cmd: "extrude", dist: Number(b.dataset.extrude) * extrusion }));
 </script>
 </body></html>
 """
@@ -1680,7 +1855,7 @@ class U1Page(orca.pages.PagesPluginCapabilityBase):
         agent = _active_agent
         if data.get("type") == "command" and agent is not None:
             agent.page_command(data)
-        state = agent.page_state() if agent is not None else {"agent": False, "connected": False}
+        state = agent.page_state() if agent is not None else idle_page_connection()
         self.post_message({"type": "state", "state": state})
 
 

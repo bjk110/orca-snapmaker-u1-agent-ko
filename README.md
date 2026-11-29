@@ -1,77 +1,71 @@
-# Snapmaker U1 printer agent for OrcaSlicer 2.5
+# orca-snapmaker-u1-agent-ko
 
-**English** · [Deutsch](README.de.md)
+OrcaSlicer 2.5에서 슬라이스한 파일을 같은 네트워크의 Snapmaker U1으로 보내고, 네 개의 툴헤드에 맞춰 인쇄할 수 있는 Python 플러그인입니다. U1의 Moonraker를 통해 필라멘트 슬롯 매핑, 타임랩스, 유량 보정, 베드 레벨링 설정을 프린터에 전달합니다. 한국어 **U1** 탭에서 인쇄 진행 상황과 카메라를 확인할 수 있습니다.
 
-![Snapmaker U1 Agent](docs/images/banner.svg)
+![orca-snapmaker-u1-agent-ko](docs/images/banner.svg)
 
-A Python printer-agent plugin that connects the **Snapmaker U1** to **OrcaSlicer 2.5** over LAN (Moonraker). It does what the built-in Snapmaker agent does not do yet:
+이 저장소는 dr-apple의 플러그인을 기반으로 한국어 사용자 화면, 인쇄 시작·취소 처리, 연결 복구를 개선하는 커뮤니티 포크입니다. [원본 프로젝트](https://github.com/dr-apple/orca-snapmaker-u1-agent)
 
-- **Print options:** timelapse, flow calibration, bed leveling, and the filament-to-slot mapping are sent to the printer. It uses the U1's own `server.files.start_local_print`, the same request Snapmaker Orca sends. See [OrcaSlicer#16836](https://github.com/OrcaSlicer/OrcaSlicer/issues/16836).
-- **Filament sync:** all four slots appear as one AMS unit. On 2.5.0-beta and later, each synced slot then gets its best preset by vendor, type, sub type and colour (e.g. *Snapmaker PLA SnapSpeed @U1*, *Snapmaker PETG HF @U1*).
-- **Status and camera:** state, temperatures, progress and storage, plus the U1's cameras as snapshots.
-- **U1 tab:** a main-window tab with camera, job, the four toolheads, motion and filament slots.
+## 릴리스 및 변경 내역
 
-![How it works: OrcaSlicer → agent plugin → Moonraker → Snapmaker U1](docs/images/how-it-works.svg)
+한국어 포크의 첫 버전은 **0.1.0**입니다. 아래의 로컬 파일 설치 방법으로 사용할 수 있습니다.
 
-## Requirements
+### 한국어 포크 0.1.0
 
-- OrcaSlicer **2.5.0** (tested with the beta and RC on macOS, Apple Silicon). 2.5.0-alpha also works, but without automatic preset assignment.
-- A U1 reachable on your network, with Moonraker on port 7125 and no API key (the U1 default). Tested with firmware 2.0.0 (paxx12).
+- U1 탭과 진행 메시지를 한국어로 표시합니다. 인쇄 중에는 작업 정보를 카메라 위에서 확인할 수 있습니다.
+- 툴헤드 교체 버튼에 실제 동작을 표시하고, 축 이동과 압출·후퇴 거리를 별도로 설정합니다. 프리셋 지정 결과는 물리 슬롯별로 표시합니다.
+- 연결이 끊기면 접속 대상과 마지막 실패 원인을 표시하고, 재연결 시 프린터 상태와 카메라를 다시 읽습니다.
+- 업로드 도중 프린터를 바꾸거나 저장된 작업의 시작을 취소하면 인쇄 시작 요청을 중단합니다. Windows에서 하위 폴더의 인쇄 미리보기도 불러올 수 있습니다.
 
-## Install
+### 원본 버전 이력
 
-1. **Preferences → Developer → Experimental Features:** enable *Use printer agents instead of print hosts*.
-2. Get the plugin, either way:
-   - **From OrcaCloud (recommended):** subscribe to [Snapmaker U1 Agent](https://cloud.orcaslicer.com/app/plugins/plugin-hub/3234badf-d674-4a39-b19b-55d5ec4a949b) in the Plugin Hub. OrcaSlicer installs it and offers updates.
-   - **Local file:** **Plugins → Install local plugin**, pick `u1_moonraker_agent.py`. Use only one of the two, or the agent runs twice.
-3. In the Plugins dialog, enable *Snapmaker U1 Agent* and both of its capabilities, *Snapmaker U1 (Moonraker)* and *U1*.
-4. Restart OrcaSlicer.
+| 구분 | 주요 변경 사항 |
+| --- | --- |
+| 원본 0.6.2 | 설치 시 슬라이스된 프로젝트의 읽기 권한을 요청해, OrcaSlicer를 다시 실행한 뒤 첫 인쇄에서 파일을 열지 못하던 문제를 수정했습니다. |
+| 원본 0.6.1 | Panchroma, PolyLite, PolyTerra처럼 제품군과 제조사 이름이 다른 스풀도 해당 제품군의 프리셋과 연결합니다. |
+| 원본 0.6.0 | Moonraker를 통한 LAN 인쇄, 인쇄 옵션 전달, 네 슬롯의 필라멘트 동기화와 U1 탭을 도입했습니다. |
 
-## Set up the printer preset
+## 설치와 첫 연결
 
-1. Select your U1 printer preset and click **Edit**. Switch on **Expert mode**.
-2. **Basic information → Advanced:**
-   - **Print host:** the U1's IP address.
-   - **Printer agent:** *Snapmaker U1 (Moonraker)*.
-3. Save the preset.
+OrcaSlicer 2.5와 같은 네트워크에서 접근할 수 있는 Snapmaker U1이 필요합니다. U1의 기본 Moonraker 포트는 `7125`입니다. 플러그인은 Python 파일 하나로 설치합니다.
 
-When OrcaSlicer asks whether the plugin may start threads and read the sliced projects (at install; on the alpha, threads at the first connect) and reach the printer on the network, allow it. The grants are listed in the Plugins dialog, where you can change them. Then open the **Device** tab.
+1. **환경설정 → 개발자 → 실험적 기능**에서 **Use printer agents instead of print hosts**를 켭니다.
+2. **플러그인 → 로컬 플러그인 설치(Install local plugin)**에서 이 저장소의 파일을 선택합니다. 원본을 OrcaCloud로 이미 설치했다면 원본 항목을 비활성화해 에이전트 하나만 실행되도록 합니다. [플러그인 파일](u1_moonraker_agent.py) · [원본 OrcaCloud 배포 페이지](https://cloud.orcaslicer.com/app/plugins/plugin-hub/3234badf-d674-4a39-b19b-55d5ec4a949b)
+3. 플러그인 목록에서 **orca-snapmaker-u1-agent-ko**와 그 아래의 **Snapmaker U1 (Moonraker)**, **U1**을 모두 활성화하고 OrcaSlicer를 다시 시작합니다. 설치 또는 첫 연결 때 스레드 실행, 슬라이스된 프로젝트 읽기, 프린터 네트워크 접근 권한을 요청하면 허용합니다.
+4. **준비** 탭에서 사용할 U1 프리셋을 선택합니다. OrcaSlicer 2.5.2에서는 프린터 이름 옆 **Wi-Fi 아이콘 → 호스트 이름, IP 또는 URL**에 U1 주소를 입력합니다. 프리셋 편집 화면에 **Print host** 항목이 있는 버전에서는 그곳에 입력합니다.
+5. 프린터 프리셋 편집에서 **전문가 모드 → 기본 정보 → 고급 → 프린터 에이전트**를 **Snapmaker U1 (Moonraker)**로 지정하고 프리셋을 저장합니다. **장치(Device)** 탭에서 프린터를 선택한 뒤 **U1** 탭에서 온도와 슬롯을 확인합니다.
 
-## Filaments
+업데이트할 때도 같은 메뉴에서 새 파일을 설치하고 OrcaSlicer를 다시 시작합니다.
 
-- Press the **sync button** in the filament area. On 2.5.0 (beta and later), each slot then gets its matching preset. The **프리셋 지정** (Assign presets) button in the U1 tab does the same without re-syncing.
-- A preset can only be assigned when it is enabled in OrcaSlicer's filament selection. Enable the presets of the filaments you use, e.g. *Snapmaker PLA Basic @U1*. Otherwise the closest enabled preset is used.
-- A slot is only reassigned to a preset of the type it already holds. If a filament preset has unsaved changes, OrcaSlicer asks first, as usual.
+## 필라멘트와 인쇄
 
-## Quick check before you start
+1. **필라멘트 영역의 동기화 버튼**을 누릅니다. U1의 네 슬롯이 OrcaSlicer에 하나의 AMS로 표시됩니다. 자동 프리셋 지정은 OrcaSlicer 2.5.0 베타부터 지원하며, 2.5.0 알파에서는 슬롯 동기화를 사용할 수 있습니다.
+2. **U1 → 필라멘트 → 프리셋 지정**을 누르면 다시 동기화하지 않고 프리셋을 지정할 수 있습니다. 플러그인은 활성화된 호환 프리셋 중 재질이 일치하는 후보를 고르고 제조사, 제품군, 색상을 고려합니다. 프로젝트와 장착 재질이 다르면 해당 슬롯을 그대로 두고 이유를 표시합니다.
+3. 슬라이스 후 전송 창에서 프로젝트 필라멘트와 프린터 슬롯의 매핑 및 인쇄 옵션을 확인합니다. **전송**은 파일을 업로드합니다. **인쇄**는 업로드한 파일의 경로와 선택한 옵션을 U1의 `server.files.start_local_print`에 전달해 인쇄를 시작합니다.
 
-Open `http://<U1-IP>:7125/server/info` in a browser. You should see JSON like:
+![OrcaSlicer에서 플러그인과 Moonraker를 거쳐 Snapmaker U1에 연결되는 과정](docs/images/how-it-works.svg)
 
-```json
-{"result": {"klippy_connected": true, "klippy_state": "ready", "moonraker_version": "…"}}
-```
+## U1 탭 사용법
 
-If not, fix the network first – the plugin talks to exactly this endpoint.
+- **인쇄 작업과 카메라** — 인쇄 중에는 파일명, 진행률, 예상 남은 시간과 일시 정지 버튼이 카메라 위에 표시됩니다. 카메라는 JPEG 스냅샷을 연속으로 갱신합니다.
+- **툴헤드와 이동** — 네 툴헤드의 온도와 현재 사용 중인 툴헤드를 확인할 수 있습니다. **2번 툴헤드로 교체** 같은 버튼은 실제 교체 명령을 보냅니다. 축 이동 간격(0.1·1·10 mm)과 압출·후퇴 거리(1·10 mm)는 별도로 선택합니다. 인쇄 중과 일시 정지 중에는 수동 제어가 접히고 이동·교체 명령이 차단됩니다.
+- **슬롯별 결과** — 각 카드의 번호는 프린터의 물리 슬롯입니다. 동기화하거나 프리셋을 지정한 뒤 `적용됨`, `이미 일치`, `재질 불일치` 등의 결과를 해당 슬롯에서 확인할 수 있습니다.
 
-## Troubleshooting
+OrcaSlicer의 기본 **장치** 탭에는 호환성을 위해 노즐 하나를 표시합니다. 네 툴헤드 상태는 **U1** 탭에 표시됩니다. 프린터 동기화 버튼은 네 노즐을 자동 구성하지 않으므로 출력에는 U1 프린터 프리셋을 사용합니다.
 
-- **Agent missing in the "Printer agent" list:** enable the plugin in the Plugins dialog and restart OrcaSlicer.
-- **"Storage must be inserted":** check that the preset has the agent *Snapmaker U1 (Moonraker)* saved. Remove older workaround files: `~/Library/Application Support/OrcaSlicer/printers/797581801.json` and `Snapmaker U1.json`.
-- The **U1** tab hides printer status and controls while it retries a lost connection. They return when the status poll succeeds.
-- Switching printers during an upload stops the start request. Canceling a stored-file print before it starts also stops the request.
+## 연결 문제와 로그
 
-## Known limits
+| 증상 | 확인할 내용 |
+| --- | --- |
+| 프린터 에이전트 목록에 U1이 없음 | 실험적 기능과 플러그인의 두 기능을 켰는지 확인하고 OrcaSlicer를 다시 시작합니다. |
+| 프린터 주소 미설정 또는 자동 재연결 중 | U1 탭의 설정 위치, 접속 대상, 마지막 실패 원인을 확인합니다. 브라우저에서 `http://<U1-IP>:7125/server/info`를 열어 `klippy_connected`가 `true`이고 `klippy_state`가 `ready`인지 확인합니다. |
+| 원하는 필라멘트 프리셋이 적용되지 않음 | OrcaSlicer 필라멘트 선택 목록에서 해당 프리셋을 활성화하고 프로젝트와 장착 스풀의 재질을 비교합니다. |
+| 저장 장치를 삽입하라는 메시지가 표시됨 | 현재 선택한 프린터 프리셋에 **Snapmaker U1 (Moonraker)**가 저장되어 있는지 확인합니다. |
 
-- The **Device** tab shows one extruder. OrcaSlicer 2.5 draws at most two, and reporting four crashes it. All four toolheads are in the U1 tab.
-- The **printer sync** button cannot match the U1's four nozzles. It keeps your printer preset.
-- The camera shows snapshots (about 5 per second), not video.
-- The U1 tab and the plugin's progress messages in this repository use Korean.
+플러그인 로그는 Windows의 `%APPDATA%\OrcaSlicer\log` 또는 macOS의 `~/Library/Application Support/OrcaSlicer/log/`에 있습니다. `python_*.log`에서 `[u1_moonraker]`를 검색하면 연결과 인쇄 기록을 찾을 수 있습니다.
 
-## Logs
+## 검증 환경과 라이선스
 
-- Plugin: `~/Library/Application Support/OrcaSlicer/log/python_*.log`. Lines start with `[u1_moonraker]`.
-- OrcaSlicer: `debug_*.log.0` in the same folder.
+원본은 macOS(Apple Silicon)의 OrcaSlicer 2.5.0 베타·RC와 U1 펌웨어 2.0.0(paxx12)에서 테스트했습니다. 이 포크의 한국어화와 인쇄 수정본은 Windows의 OrcaSlicer 2.5.2에서 사용자가 동작을 확인했습니다. 이후 추가한 U1 탭 개선은 모의 OrcaSlicer·Moonraker와 세 가지 창 너비의 브라우저 검사로 검증했으며, 해당 변경의 실기 확인은 남아 있습니다.
 
-## License
-
-MIT, see [LICENSE](LICENSE). This is not an official Snapmaker or OrcaSlicer project.
+원본 저작권과 MIT 라이선스를 따릅니다. [라이선스 전문](LICENSE)
